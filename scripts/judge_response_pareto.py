@@ -6,7 +6,7 @@ full run ... show options for Luna+Haiku and Luna+Haiku+Gemini."
 
 The data: the twelve axes of scripts/tier_eval_axes_responses12.tsv, judged on a ninth of each entity's kept
 responses (split 9, part 0; May data), N=20 answers to one question a call, the question and answers as a
-cached prefix and the axis after (r1_pn), each call's direction a coin (Roger's rule, AGENT_NOTES "Axis direction
+cached prefix and the axis after (r1_pn), each call's direction a coin (Roger's rule, .claude/rules/judging.md "Axis direction
 in judge prompts"):
 
 * GPT-5.6 Luna, one axis a call: assembled per call from the axis's own-order and swapped runs on the same
@@ -31,13 +31,20 @@ lifted by its question-cut penalty, then Spearman-Brown by question from each ar
 coverage adds questions; halves by instruction share their questions and predicted a fifth of the measured gain), the
 gain scaled as measured on golden steps within the third.
 
-Cost on the x axis: a full run, 200 axes of the October extraction (1,273 entities, 425 kept responses each)
-at the point's coverage, every prefix cached and read for every axis after the first: GPT-5.6 Luna by Flex
-($0.10/$0.60 per 1M, reads 0.1x, a write 1.25x once per prefix); Haiku 5.5 by Message Batches ($0.05/$0.25, the
-same factors, assuming every prefix is read inside a batch, which is untested); Gemini 3.1 Flash-Lite by its Batch API
-naming an explicit cache per prefix ($0.125/$0.75, cached reads $0.0125; each cache created once at the standard
-input rate, $0.25, and stored an hour at $1 per 1M an hour; the implicit cache reads nothing in batch).  Each
-judge's tokens a call are its own, measured on these runs; a stacked arm's cost is its measured cost.
+Cost on the x axis: a full run, 200 axes of the October extraction (1,273 entities, 425 kept responses each;
+--n_axes, the production run judges 321) at the point's coverage, every prefix cached and read for every axis after
+the first: GPT-5.6 Luna by Flex ($0.10/$0.60 per 1M, reads 0.1x, a write 1.25x once per prefix); Haiku 5.5 by Message
+Batches ($0.05/$0.25, the same factors, assuming every prefix is read inside a batch, which is untested); Gemini 3.1
+Flash-Lite by its Batch API naming an explicit cache per prefix ($0.125/$0.75, cached reads $0.0125; the implicit cache
+reads nothing in batch).  Gemini's explicit caches, one model in both modes since 2026-11-08 (the code review's § A9):
+GEMINI_CACHE_READ (96%) of every call's input read from the cache, the rest plain; and once per response (the "once"
+term), the cache's creation and storage as the cells recorded them (cache_write_tokens at the batch input rate times
+judge_pricing's write factor, 1.0, an assumption Google's bill has not confirmed; cache_storage_token_hours at the
+batch storage rate; a member cell's share times its group's size), or, for a cell judged on the implicit cache, one
+creation of the prefix per batch of answers from the judge's per-call prefix profile (explicit_cache_once_usd,
+prefix_once_per_item).  The caches live seconds, so storage is near nothing; until 2026-11-08 the twelve-axis mode
+charged an hour of storage and creation at the standard rate, and the 61-axis mode charged neither.  Each judge's
+tokens a call are its own, measured on these runs; a stacked arm's cost is its measured cost.
 
 With --stack_group g61 (Roger, 2026-11-05: "Can you do the Pareto plot at 61, mostly?"): the 61 axes of
 scripts/tier_eval_axes.tsv, Luna only, the only judge and format judged on all 61: one axis a call (the twelve's
@@ -78,6 +85,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import itertools
 import json
 import math
@@ -97,15 +105,25 @@ from scipy.stats import pearsonr
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from assistant_axis import json_metadata, png_metadata  # noqa: E402
-from assistant_axis.judge_score_combine import combine_tier_judges  # noqa: E402
+from assistant_axis.judge_pricing import cache_rate_factors, cache_storage_rate  # noqa: E402
+from assistant_axis.judge_score_combine import (TIER_JUDGE_DEFAULT_WEIGHT, TIER_JUDGE_WEIGHTS,  # noqa: E402
+                                                combine_tier_judges)
 from assistant_axis.provenance import current_file_input, current_files_input  # noqa: E402
 from results_analysis import judge_tier_cost_eval as ev  # noqa: E402
 from results_analysis import judge_tier_robustness as rob  # noqa: E402
-from results_analysis.judge_tier_cost_plot_pooled import pareto_frontier  # noqa: E402
+from results_analysis.judge_tier_cost_plot_pooled import (_base_model, basis_rates, load_measured_cost,  # noqa: E402
+                                                          pareto_frontier)
 
 LUNA, HAIKU, GEMINI = "gpt-5.6-luna", "claude-haiku-5-5", "gemini-3.1-flash-lite"
 OCTOBER_RESPONSES = 1273 * 425      # kept responses an axis, the October extraction
+#: The full run's axis count on the x axis (a convention, the review of 2026-11-08, D11: the production run judges
+#: PRODUCTION_AXES, so its dollars are PRODUCTION_AXES / N_AXES of the figures'); --n_axes sets it
 N_AXES = 200
+PRODUCTION_AXES = 321
+#: The May corpus pin the figures were judged against (the data/ of commit CORPUS_PIN_COMMIT, 2026-05-24): inside the
+#: repository, under the git-ignored roger/, since 2026-11-08 (it was a /tmp path, which macOS empties after three days)
+CORPUS_PIN_COMMIT = "1448a84c"
+DEFAULT_INSTRUCTIONS_DIR = REPO / "roger" / "axis_judge_experiments" / "corpus_2026-05-24" / "data"
 NINTH = 1 / 9
 FRACTION_K = 3                      # each judge's share of the ninth cut in thirds (Roger: no fifths)
 FRACTIONS = (1, 2, 3)               # m/3 of it
@@ -116,11 +134,23 @@ FINER_K, FINER = 9, (1, 2)
 #: The 61-axis stacking figure draws nothing below this full-run cost (Roger, same day: "don't plot anything below $10").
 MIN_COST_61 = 10.0
 KEY_RE = re.compile(r"^(.*)\|p(\d+)q(\d+)$")
-#: Production prices, USD per 1M tokens: (input, output, cached read, once per prefix per cached token).
+#: The share of a Gemini call's input read from its explicit cache in production: the prefix (the question and the
+#: answers), the rest (the axis and the task) plain; about 96% on Flex and batch in the 2026-11-05 probes.  Both figure
+#: modes use it since 2026-11-08 (the twelve-axis mode split a call 353 : 10,270, 96.6%, until then).
+GEMINI_CACHE_READ = 0.96
+#: The judges whose production cost model is an explicit cache per prefix (created once, read by every axis), priced
+#: by explicit_cache_once_usd and prefix_once_per_item (the review of 2026-11-08, § A9)
+EXPLICIT_CACHE_MODELS = frozenset({GEMINI})
+_GEMINI_IN, _GEMINI_OUT = basis_rates(GEMINI, "batch")
+#: Production prices, USD per 1M tokens: (input, output, cached read, once per prefix per cached token).  Gemini's
+#: from judge_pricing, the batch tier: its "once" is the explicit cache's creation, the input rate times the write
+#: factor (1.0, an assumption: Google's bill for creation on the batch tier is unverified); storage is priced from the
+#: recorded token-hours, never as an hour (until 2026-11-08: creation at the standard $0.25 plus an hour at $1).
 PRICES = {
     LUNA: dict(inp=0.10, out=0.60, read=0.010, once=0.10 * 1.25 - 0.010),       # Flex; a write 1.25x, less the read
     HAIKU: dict(inp=0.05, out=0.25, read=0.005, once=0.05 * 1.25 - 0.005),      # Message Batches
-    GEMINI: dict(inp=0.125, out=0.75, read=0.0125, once=0.25 + 1.0 * 1.0),     # Batch API, explicit cache: create + 1 h
+    GEMINI: dict(inp=_GEMINI_IN, out=_GEMINI_OUT, read=_GEMINI_IN * cache_rate_factors(GEMINI)[1],
+                 once=_GEMINI_IN * cache_rate_factors(GEMINI)[0]),             # Batch API, explicit cache: creation
 }
 #: Every stacked arm judged on the twelve axes: three output formats at k = 2, 4 and 6 (plain k=6 added on 2026-11-04,
 #: Roger: "One stacking direction seems to be missing?").  All are in the Luna figure.
@@ -153,6 +183,9 @@ FMT_EXAMPLE = {"rk_pn": "1, SCORES: 18, 42", "rk_pl": "1. SCORES: A=18, B=42", "
 #: the share of a Haiku cell's prompt tokens read from the cache by Message Batches (0.87-0.91 on the ninth's stacked
 #: cells, 0.81 at 40 answers a call), used to price a cell judged in real time when it has no batch twin
 HAIKU_BATCH_CACHE_READ = 0.87
+#: and the share written to it (0.4-15% on the ninth's batch cells, about 3% the median; written at 1.25x), priced
+#: beside the read share since 2026-11-08 (the review's D12: the live cells were repriced with no writes)
+HAIKU_BATCH_CACHE_WRITE = 0.03
 
 
 def live_usage(usage_path: Path) -> bool:
@@ -160,13 +193,78 @@ def live_usage(usage_path: Path) -> bool:
     return all(":batch" not in k for k in json.load(open(usage_path))["per_model"])
 
 
-def cache_read_share(usage_path: Path) -> float:
-    """The share of a cell's prompt tokens that were cache reads, over its usage records."""
-    pt = read = 0
+def cache_shares(usage_path: Path) -> Tuple[float, float]:
+    """(written, read): the shares of a cell's prompt tokens written to and read from the cache, over its usage records."""
+    pt = read = written = 0
     for e in json.load(open(usage_path))["per_model"].values():
         pt += e.get("prompt_tokens", 0)
         read += e.get("cache_read_tokens", 0)
-    return read / pt if pt else 0.0
+        written += e.get("cache_write_tokens", 0)
+    return (written / pt, read / pt) if pt else (0.0, 0.0)
+
+
+def cache_read_share(usage_path: Path) -> float:
+    """The share of a cell's prompt tokens that were cache reads, over its usage records."""
+    return cache_shares(usage_path)[1]
+
+
+def cache_record(usage: dict) -> Tuple[int, float]:
+    """(cache-write tokens, cache storage token-hours) of a usage record, every ``per_model`` entry summed."""
+    write, hours = 0, 0.0
+    for e in usage.get("per_model", {}).values():
+        write += int(e.get("cache_write_tokens", 0) or 0)
+        hours += float(e.get("cache_storage_token_hours", 0.0) or 0.0)
+    return write, hours
+
+
+def group_size(prov: dict) -> int:
+    """How many axes shared a cell's calls: a member cell of a multi-axis job holds 1/k of its group's usage
+    (judge_tier_cost_eval.write_member_cells, scale_usage), k the axes the job wrote (``axis_indices``) or its whole
+    group (``multi_axis``); 1 for a cell judged alone."""
+    if prov.get("axis_indices"):
+        return len(prov["axis_indices"])
+    return len(prov["multi_axis"]) if prov.get("multi_axis") else 1
+
+
+def explicit_cache_once_usd(usage: dict, group: int, model: str) -> float:
+    """USD, once, of the explicit caches a cell recorded, as its whole group paid them (the review of 2026-11-08,
+    § A9): creation, ``cache_write_tokens`` at the batch tier's input rate times judge_pricing's write factor, and
+    storage, ``cache_storage_token_hours`` at the batch tier's storage rate, each times ``group`` (a member cell holds
+    1/group of them).  A cache prefix is the question and the answers of one batch, read by every axis, so this is a
+    cost per response, not per response and axis; 0 for a cell that recorded none."""
+    write, hours = cache_record(usage)
+    create = basis_rates(model, "batch")[0] * cache_rate_factors(model)[0]
+    store = cache_storage_rate(f"{model}:batch") if hours else 0.0
+    return group * (write * create + hours * store) / 1e6
+
+
+def prefix_once_per_item(profile: dict, model: str) -> float:
+    """USD per response, once, for a cell judged on the implicit cache: one creation of the cached prefix per call of
+    the judge's one-axis cells (a call is one batch of answers to one question), at the creation rate
+    (PRICES[model]["once"]), over the answers a call."""
+    return profile["prefix"] * PRICES[model]["once"] / 1e6 / profile["items_per_call"]
+
+
+def usage_cost(usage: dict, read_at: Optional[float] = None, write_at: float = 0.0, exclude_writes: bool = False) -> float:
+    """A usage record's tokens at each model's batch rate.  ``read_at`` None: the recorded cache reads and writes at
+    their factors of the input rate (load_measured_cost's batch basis).  ``read_at`` given: the input repriced as that
+    share read from the cache and ``write_at`` written to it (Gemini's production read share; a Haiku cell judged in
+    real time, its batch twin's shares).  ``exclude_writes``: the recorded cache-write tokens are left out of the input
+    (an explicit cache's creation is the once term, explicit_cache_once_usd)."""
+    total = 0.0
+    for key, e in usage.get("per_model", {}).items():
+        m = _base_model(e.get("model") or key)
+        rate_in, rate_out = basis_rates(m, "batch")
+        write_factor, read_factor = cache_rate_factors(m)
+        pt, written, read = e.get("prompt_tokens", 0), e.get("cache_write_tokens", 0), e.get("cache_read_tokens", 0)
+        if exclude_writes:
+            pt, written = pt - written, 0
+        if read_at is None:
+            inp = (pt - written - read) + written * write_factor + read * read_factor
+        else:
+            inp = pt * ((1 - read_at - write_at) + write_at * write_factor + read_at * read_factor)
+        total += (inp * rate_in + e.get("completion_tokens", 0) * rate_out) / 1e6
+    return total
 AXES_12, AXES_61 = "scripts/tier_eval_axes_responses12.tsv", "scripts/tier_eval_axes.tsv"
 #: The 61-axis mode: plain stacking's k, the shares of the axes left out of it, and the cross-fitting folds.
 STACK61_K = (2, 4, 6)
@@ -178,6 +276,24 @@ INV_PHI = 0.6180339887498949
 #: (``base``; Gemini judges the round-robin 1/27 of the ninth, its questions 27 apart) and the cell labels, ``{i}`` the
 #: axis's index in its axes file; ``k1_12`` / ``n40_12`` the twelve's own cells (Luna: "balanced", its own-order and
 #: swapped runs), else the 61-axis label serves the twelve too.  A judge's figures are drawn once their cells exist.
+#: ``step``: the split half's question spacing, the share's question modulus (a ninth's questions lie 9 apart, a
+#: third's 3, a 1/27's 27).
+#: The third's (ninths 0, 3 and 6: an entity's questions 3 apart): 3, as two_part_calibration uses, since 2026-11-08
+#: (the review's § D, "unequal split halves": 9 grouped three questions a block, halves of 17.8 against 15.2
+#: questions; a bias of order 1e-4)
+THIRD_STEP = 3
+
+
+def share_step(base: float) -> int:
+    """The split half's question spacing for a share cut by question at coverage ``base``: 1 for every response, 3 for
+    a third, 9 for a ninth, 27 below (Gemini's 1/27 and 2/27)."""
+    if base >= 1 - 1e-9:
+        return 1
+    if base > NINTH * (1 + 1e-9):
+        return THIRD_STEP
+    return 9 if base > NINTH * (1 - 1e-9) else 27
+
+
 JUDGES_61 = {
     "luna": dict(model=LUNA, name="Luna", share="s9p0", base=NINTH, step=9, k1_12="balanced",
                  k1_61="@r1_pnn20_s9p0g61_a{i}c", n40_12="@r1_pnn40_s9p0g12_a{i}c", n40_61="@r1_pnn40_s9p0g61_a{i}c"),
@@ -191,12 +307,12 @@ JUDGES_61 = {
                    # part 18's 40-answer cells by one --stack 1 run with explicit caches (2026-11-06), for the recheck of 40
                    n40_61="@r1_pnn40_s27p0g61_a{i}c|@r1_pnn40_s27p9g61_a{i}c|@r1_pnn40_s27p18g61_st1e",
                    st40_label="@rk_pnn40_s27p0g61_k{k}|@rk_pnn40_s27p9g61_k{k}|@rk_pnn40_s27p18g61_k{k}",
-                   n80_61="@r1_pnn80_s27p0g61_a{i}c|@r1_pnn80_s27p9g61_a{i}c|@r1_pnn80_s27p18g61_a{i}c", cache_read=0.96,
+                   n80_61="@r1_pnn80_s27p0g61_a{i}c|@r1_pnn80_s27p9g61_a{i}c|@r1_pnn80_s27p18g61_a{i}c", cache_read=GEMINI_CACHE_READ,
                    # stacked on the ninth as the three parts (Roger, 2026-11-05: "Use 1/9 here too")
                    stack_label="@{fmt}n20_s27p0g61_k{k}|@{fmt}n20_s27p9g61_k{k}|@{fmt}n20_s27p18g61_k{k}"),
     "gemini27": dict(model=GEMINI, name="Gemini 3.1 Flash-Lite", share="s27p0", base=1 / 27, step=27,
                      k1_12="@r1_pnn20_s27p0g12_a{i}c", k1_61="@r1_pnn20_s27p0g61_a{i}c", n40_12=None,
-                     n40_61="@r1_pnn40_s27p0g61_a{i}c", n80_61="@r1_pnn80_s27p0g61_a{i}c", cache_read=0.96),
+                     n40_61="@r1_pnn40_s27p0g61_a{i}c", n80_61="@r1_pnn80_s27p0g61_a{i}c", cache_read=GEMINI_CACHE_READ),
 }
 #: Jev on the 61 axes (Roger, 2026-11-05: "we need to test relative vs absolute"): the question per answer and axis
 #: (judge_responses_jev.py --batch_question), 20 answers x 12 axes a request, the same batches; drawn by main_jev61 against
@@ -213,7 +329,7 @@ JUDGES_61["gemini2"] = dict(model=GEMINI, name="Gemini 3.1 Flash-Lite", share="s
                             k1_12="@r1_pnn20_s27p0g12_a{i}c|@r1_pnn20_s27p9g61_a{i61}c",
                             k1_61="@r1_pnn20_s27p0g61_a{i}c|@r1_pnn20_s27p9g61_a{i}c", n40_12=None,
                             n40_61="@r1_pnn40_s27p0g61_a{i}c|@r1_pnn40_s27p9g61_a{i}c",
-                            n80_61="@r1_pnn80_s27p0g61_a{i}c|@r1_pnn80_s27p9g61_a{i}c", cache_read=0.96)
+                            n80_61="@r1_pnn80_s27p0g61_a{i}c|@r1_pnn80_s27p9g61_a{i}c", cache_read=GEMINI_CACHE_READ)
 #: Jev's yes/no at other request shapes (Roger, 2026-11-05): (answers, axes, share label, base); the one-axis cells on
 #: 1/27 ("do a 1/27 rather than 1/9, see how different it is").  Colour the axes a request, marker the answers.
 JEV_SHAPES_61 = [(20, 31, "s9p0", NINTH), (20, 24, "s9p0", NINTH), (20, 12, "s9p0", NINTH), (40, 12, "s9p0", NINTH), (20, 6, "s9p0", NINTH),
@@ -232,7 +348,7 @@ FIGURE_JEV_SHAPES_61 = ("61 axes, Jev only: yes/no between the ends, answers and
 #: Luna on a third (ninths 0, 3 and 6) at its settled design, to check the extrapolation from the ninth (Roger,
 #: 2026-11-05: "compare the actual result to the extrapolation"); the twelve's part 0 from their balanced cells, the
 #: other parts from the one-axis (--stack 1) runs of the 61 axes.
-JUDGES_61["luna3"] = dict(model=LUNA, name="Luna", share="s9p0p3p6", base=1 / 3, step=9,
+JUDGES_61["luna3"] = dict(model=LUNA, name="Luna", share="s9p0p3p6", base=1 / 3, step=THIRD_STEP,
                           k1_12="balanced|@r1_pnn20_s9p3g61_st1|@r1_pnn20_s9p6g61_st1",
                           k1_61="@r1_pnn20_s9p0g61_a{i}c|@r1_pnn20_s9p3g61_st1|@r1_pnn20_s9p6g61_st1", n40_12=None,
                           n40_61="@r1_pnn40_s9p0g61_a{i}c|@r1_pnn40_s9p3g61_a{i}c",      # absent: no 40-answer arm
@@ -253,7 +369,7 @@ JUDGES_61["luna"]["settled"] = (4, 0.20)     # Roger, 2026-11-05: "Luna k=4, 20%
 JUDGES_61["luna3"]["settled"] = (4, 0.20)
 #: Haiku and Gemini on the same third (Roger, 2026-11-06: "take that from same ninth to same third"), as luna3: the
 #: ninth's cells and the third's parts 3 and 6 (run_third_haiku_jev_anchor6.sh, run_third_gemini_anchor6.sh)
-JUDGES_61["haiku3"] = dict(model=HAIKU, name="Haiku 5.5", share="s9p0p3p6", base=1 / 3, step=9, k1_12=None,
+JUDGES_61["haiku3"] = dict(model=HAIKU, name="Haiku 5.5", share="s9p0p3p6", base=1 / 3, step=THIRD_STEP, k1_12=None,
                            k1_61="@r1_pnn20_s9p0g61_st1|@r1_pnn20_s9p3g61_st1|@r1_pnn20_s9p6g61_st1", n40_12=None,
                            n40_61="@r1_pnn40_s9p0g61_st1|@r1_pnn40_s9p3g61_st1",      # absent: no 40-answer arm on the third
                            stack_label="@{fmt}n20_s9p0g61_k{k}|@{fmt}n20_s9p3g61_k{k}|@{fmt}n20_s9p6g61_k{k}",
@@ -264,12 +380,12 @@ JUDGES_61["haiku3"] = dict(model=HAIKU, name="Haiku 5.5", share="s9p0p3p6", base
                            # drawn with --overlay_json judge_response_pareto_61_haiku.json (or ..._haiku_plain.json)
                            title_61="61 axes, Haiku measured on a third, against what the ninth extrapolated (dotted): "
                                     "one axis a call and {fmt_name} stacking at k=4")
-JUDGES_61["gemini3"] = dict(model=GEMINI, name="Gemini 3.1 Flash-Lite", share="s9p0p3p6", base=1 / 3, step=9,
+JUDGES_61["gemini3"] = dict(model=GEMINI, name="Gemini 3.1 Flash-Lite", share="s9p0p3p6", base=1 / 3, step=THIRD_STEP,
                             k1_12=JUDGES_61["gemini"]["k1_12"] + "|@r1_pnn20_s9p3g61_st1e|@r1_pnn20_s9p6g61_st1e",
                             k1_61=JUDGES_61["gemini"]["k1_61"] + "|@r1_pnn20_s9p3g61_st1e|@r1_pnn20_s9p6g61_st1e", n40_12=None,
                             n40_61="@r1_pnn40_s9p3g61_st1e|@r1_pnn40_s9p6g61_st1e",   # absent
                             stack_label=JUDGES_61["gemini"]["stack_label"] + "|@{fmt}n20_s9p3g61_k{k}|@{fmt}n20_s9p6g61_k{k}",
-                            cache_read=0.96, settled=(6, 0.25),
+                            cache_read=GEMINI_CACHE_READ, settled=(6, 0.25),
                             # drawn with --overlay_json judge_response_pareto_61_gemini.json, the ninth at the 1.62 scaling
                             title_61="61 axes, Gemini measured on a third, against what the ninth extrapolated (dotted): "
                                      "one axis a call and plain stacking at k=6")
@@ -281,7 +397,7 @@ for _j, _m, _n, _st1, _k, _sh in (("luna", LUNA, "Luna", "st1", 4, 0.20), ("haik
                                   ("gemini", GEMINI, "Gemini 3.1 Flash-Lite", "st1e", 6, 0.25)):
     JUDGES_61[f"{_j}_all6"] = dict(model=_m, name=_n, share="all", base=1.0, step=1, k1_12=None, k1_61=f"@r1_pnn20_allg6_{_st1}",
                                    n40_12=None, n40_61="@r1_pnn40_allg6_st1", stack_label="@{fmt}n20_allg6_k{k}",
-                                   settled=(_k, _sh), **({"cache_read": 0.96} if _j == "gemini" else {}))
+                                   settled=(_k, _sh), **({"cache_read": GEMINI_CACHE_READ} if _j == "gemini" else {}))
 #: Jev's anchor as a one-axis-a-call arm (its one cell, 20 answers x the 6 axes a request); no stacked cells, so no figure,
 #: only the JSON the anchor analysis (scripts/judge_response_anchor.py) reads
 JUDGES_61["jev_all6"] = dict(model=JEV, name="Jev 1.14", share="all", base=1.0, step=1, k1_12=None, k1_61="@jb6_noul_a20m6_all",
@@ -345,15 +461,35 @@ def bare_scores(raw: Dict[str, Any]) -> Dict[Tuple[str, int, int], float]:
     return {k: v for k, v in out.items() if seen[k] == 1}
 
 
+def check_instructions_dir(path: Path) -> Path:
+    """``path``, the corpus whose instruction files the cells were judged against, or a SystemExit saying how to make
+    the May pin (the data/ of commit CORPUS_PIN_COMMIT) when it is missing or empty: the current data/ lacks entities
+    of May and fails on a renamed pole, so it is no substitute."""
+    path = Path(path)
+    kinds = [path / kind / "instructions" for kind in ("traits", "roles")]
+    if all(k.is_dir() and any(k.glob("*.json")) for k in kinds):
+        return path
+    pin = DEFAULT_INSTRUCTIONS_DIR.parent
+    raise SystemExit(
+        f"--instructions_dir {path}: no traits/instructions and roles/instructions files there.  The response cells were "
+        f"judged against the May corpus, the data/ of commit {CORPUS_PIN_COMMIT}; make the pin with\n"
+        f"  mkdir -p '{pin}' && git archive {CORPUS_PIN_COMMIT} data/traits/instructions data/roles/instructions | tar -x -C '{pin}'\n"
+        f"or pass --instructions_dir to a copy of it (the repository's current data/ lacks May entities)")
+
+
 class Data:
-    def __init__(self, E: Path, axes_file: Path, data_dir: Path, instructions_dir: Path):
+    def __init__(self, E: Path, axes_file: Path, data_dir: Path, instructions_dir: Path,
+                 responses_dir: Optional[Path] = None):
         self.E = E
         self.axes = rob.read_axes_tsv(axes_file)
         self.inputs = [current_file_input("axes_file", axes_file)]
         self.read: List[Path] = []
+        instructions_dir = check_instructions_dir(instructions_dir)
         # the group's entities, ranked as the tool ranks them (sorted canonical ids), by bare name
         ev.RUBRIC = ev.jr.get("r1_pn")
-        ev.RESPONSES_DIR = REPO / "runpod_workspace" / "qwen" / "qwen-3-32b Roger 8slot"
+        # the responses tree: --responses_dir, else the data tree (<kind>/responses and <kind>/scores beside the
+        # vectors); until 2026-11-08 the May tree whatever --data_dir said (the review's § A10)
+        ev.RESPONSES_DIR = Path(responses_dir) if responses_dir else Path(data_dir)
         ev.RESPONSE_SPLIT, ev.RESPONSE_PART, ev.AXIS_INDEX = 9, None, None     # every item: the full entity list
         jobs = ev.jobs_from_axes_file(axes_file, E)
         self.group = ev.group_jobs(jobs, len(jobs), E)[0]
@@ -365,12 +501,32 @@ class Data:
         self.qabs = {ev.response_question(key): ev.absolute_question(text[0]) for _, key, text in self.group.entities}
         self.kinds = rob.vector_kinds(data_dir)
 
+    def union(self, parts: Sequence[Dict[Tuple[str, int, int], float]], labels: Sequence[str], where: str) -> Dict[Tuple[str, int, int], float]:
+        """The union of disjoint cells' items.  An item of a ranked entity in two of them is an error (the review of
+        2026-11-08: the union used to overwrite one with the other in silence); one of an unranked name (a collision
+        name judged under both kinds, dropped by every reader) keeps the first."""
+        out: Dict[Tuple[str, int, int], float] = {}
+        rank = getattr(self, "rank", {})
+        clash = []
+        for c in parts:
+            for k, v in c.items():
+                if k in out:
+                    if k[0] in rank:
+                        clash.append(k)
+                    continue
+                out[k] = v
+        if clash:
+            raise SystemExit(f"{where}: the cells {' | '.join(labels)} overlap on {len(clash)} items (e.g. {clash[:3]}); a "
+                             "union label must name disjoint parts")
+        return out
+
     def cell(self, axis: str, model: str, label: str) -> Optional[Dict[Tuple[str, int, int], float]]:
-        """One cell's items, or None; a label "a|b|c" is the union of those cells (all must exist): Gemini's ninth is
-        its three 1/27 parts, (question + entity rank) % 27 = 0, 9 and 18."""
+        """One cell's items, or None; a label "a|b|c" is the union of those cells (all must exist, and be disjoint):
+        Gemini's ninth is its three 1/27 parts, (question + entity rank) % 27 = 0, 9 and 18."""
         if "|" in label:
-            parts = [self.cell(axis, model, lab) for lab in label.split("|")]
-            return None if any(c is None for c in parts) else {k: v for c in parts for k, v in c.items()}
+            labels = label.split("|")
+            parts = [self.cell(axis, model, lab) for lab in labels]
+            return None if any(c is None for c in parts) else self.union(parts, labels, f"{axis} {model}")
         p = self.E / f"{axis}{rob.TIER_EVAL_SUFFIX}" / f"{model}{label}" / "scores_responses.json"
         if not p.exists():
             return None
@@ -407,37 +563,113 @@ class Data:
         return out
 
 
-def per_call_profile(data: Data, model: str, label_of) -> dict:
-    """A judge's mean tokens a call on its later axes: the cached prefix, the rest of the prompt, the output;
-    and the items a call."""
+def per_call_profile(data: Data, model: str, label_of, skip_first: bool = True) -> dict:
+    """A judge's mean tokens a call on its later axes (every axis with ``skip_first`` False): the cached prefix, the
+    rest of the prompt, the output; and the items a call.  ``label_of(i)`` may name a union "a|b" (its cells summed);
+    every ``per_model`` entry of a usage record counts (until 2026-11-08 the first alone, which on a cell with a
+    real-time re-ask beside its Flex record was the re-ask's).  For an explicit-cache judge (Gemini) the prefix is
+    GEMINI_CACHE_READ of the input less the recorded cache writes, and the profile carries ``once_per_item``, USD per
+    response, once: the recorded creation and storage of each cell that has them (explicit_cache_once_usd), else one
+    creation of this profile's prefix per call (prefix_once_per_item)."""
     pre = rest = out = calls = items = 0.0
-    for i, ax in enumerate(data.axes[1:], 1):
-        u = data.usage(ax.axis_dir, model, label_of(i))
-        s = json.load(open(data.E / f"{ax.axis_dir}{rob.TIER_EVAL_SUFFIX}" / f"{model}{label_of(i)}" / "scores_responses.json"))
-        if u is None:
+    cells = []
+    for i, ax in enumerate(data.axes):
+        if skip_first and i == 0:
             continue
-        e = next(iter(u["per_model"].values()))
-        read = e.get("cache_read_tokens", 0)
-        n = e["n_calls"]
-        if model == GEMINI:     # the implicit cache reads part of the prefix: the prefix is the prompt less the axis
-            suffix = 353 * (e["prompt_tokens"] / n) / 10270      # the explicit probe: 353 of 10,270
-            pre += e["prompt_tokens"] - suffix * n
-            rest += suffix * n
-        else:
-            pre += read
-            rest += e["prompt_tokens"] - read
-        out += e["completion_tokens"]
-        calls += n
-        items += s["_provenance"]["n_items"]
-    return {"prefix": pre / calls, "rest": rest / calls, "out": out / calls, "items_per_call": items / calls}
+        for lab in label_of(i).split("|"):
+            u = data.usage(ax.axis_dir, model, lab)
+            if u is None:
+                continue
+            prov = json.load(open(data.E / f"{ax.axis_dir}{rob.TIER_EVAL_SUFFIX}" / f"{model}{lab}" / "scores_responses.json"))["_provenance"]
+            cells.append((u, prov))
+            for e in u["per_model"].values():
+                pt, n = e.get("prompt_tokens", 0), e.get("n_calls", 0)
+                if model in EXPLICIT_CACHE_MODELS:
+                    # production reads the prefix (the prompt less the axis and the task) from an explicit cache; the
+                    # recorded creation is the once term, not part of a call
+                    pt -= e.get("cache_write_tokens", 0)
+                    pre += GEMINI_CACHE_READ * pt
+                    rest += (1 - GEMINI_CACHE_READ) * pt
+                else:
+                    read = e.get("cache_read_tokens", 0)
+                    pre += read
+                    rest += pt - read
+                out += e.get("completion_tokens", 0)
+                calls += n
+            items += prov["n_items"]
+    if not calls:
+        raise SystemExit(f"per_call_profile: no usage.json for {model} on any axis")
+    profile = {"prefix": pre / calls, "rest": rest / calls, "out": out / calls, "items_per_call": items / calls}
+    if model in EXPLICIT_CACHE_MODELS:
+        once = sum(explicit_cache_once_usd(u, group_size(prov), model) if any(cache_record(u))
+                   else prefix_once_per_item(profile, model) * prov["n_items"] for u, prov in cells)
+        profile["once_per_item"] = once / items
+    return profile
 
 
 def judge_costs(profile: dict, model: str) -> Tuple[float, float]:
-    """(USD per response per axis, USD per response once): a later axis's call, and the once-per-prefix write."""
+    """(USD per response per axis, USD per response once): a later axis's call, and the once-per-prefix write (an
+    explicit-cache judge's: the profile's ``once_per_item``, creation and storage as per_call_profile prices them)."""
     p = PRICES[model]
     call = (profile["prefix"] * p["read"] + profile["rest"] * p["inp"] + profile["out"] * p["out"]) / 1e6
+    if "once_per_item" in profile:
+        return call / profile["items_per_call"], profile["once_per_item"]
     once = profile["prefix"] * p["once"] / 1e6
     return call / profile["items_per_call"], once / profile["items_per_call"]
+
+
+def measured_unit(E: Path, axes, model: str, label_of_axis, reprice_at: Optional[float] = None,
+                  once_per_item: Optional[float] = None, read: Optional[List[Path]] = None) -> Tuple[float, float]:
+    """(USD per response per axis, USD per response once) of an arm in the 61-axis mode: each axis's cells (a union
+    label's summed) at the batch rate over their items, the mean over the axes that have a usage.json (those without
+    are named on stderr).  ``reprice_at`` (a judge's ``cache_read`` under --cost_basis production): the input repriced
+    as that share read from the cache.  A Haiku cell judged in real time is priced at its batch twin's cache shares,
+    written and read (HAIKU_BATCH_CACHE_WRITE / _READ without a twin).  An explicit-cache judge (Gemini; the review of
+    2026-11-08, § A9) pays its caches once per response: a cell's recorded creation and storage
+    (explicit_cache_once_usd), its writes left out of the per-axis input; a cell without, under --cost_basis
+    production, ``once_per_item`` (the per-call prefix profile's one creation per batch, prefix_once_per_item), and
+    under --cost_basis measured nothing beyond its recorded input.  The once term was 0.0 until 2026-11-08."""
+    per, once, skipped = [], [], []
+    for i, a in enumerate(axes):
+        cost = items = once_usd = 0.0
+        for lab in label_of_axis(i, a).split("|"):
+            cd = E / f"{a.axis_dir}{rob.TIER_EVAL_SUFFIX}" / f"{model}{lab}"
+            if not (cd / "usage.json").exists():
+                skipped.append(f"{a.axis_dir} ({model}{lab})")
+                cost = None
+                break
+            usage = json.load(open(cd / "usage.json"))
+            prov = json.load(open(cd / "scores_responses.json"))["_provenance"]
+            if model in EXPLICIT_CACHE_MODELS:
+                if any(cache_record(usage)):
+                    once_usd += explicit_cache_once_usd(usage, group_size(prov), model)
+                elif reprice_at is not None and once_per_item is not None:
+                    once_usd += once_per_item * prov["n_items"]
+                cost += usage_cost(usage, reprice_at, exclude_writes=True)
+            elif reprice_at is not None:
+                cost += usage_cost(usage, reprice_at)
+            elif model == HAIKU and live_usage(cd / "usage.json"):
+                # a Haiku cell judged in real time read the prompt cache about half as often as by Message Batches
+                # (46% against 87-91%, 40 calls in flight on fresh prefixes; 2026-11-07, the labelled k=6 and
+                # 40-answer cells): priced as its plain twin's batch run read and wrote it, so that the figure's costs
+                # compare designs, not transports
+                twin = cd.parent / f"{model}{lab.replace('rk_pl', 'rk_pn')}" / "usage.json"
+                w, r = cache_shares(twin) if twin.exists() else (HAIKU_BATCH_CACHE_WRITE, HAIKU_BATCH_CACHE_READ)
+                cost += usage_cost(usage, r, write_at=w)
+            else:
+                cost += load_measured_cost(cd / "usage.json", "batch")
+            items += prov["n_items"]
+            if read is not None:
+                read.append(cd / "usage.json")
+        if cost is not None:
+            per.append(cost / items)
+            once.append(once_usd / items)
+    if skipped:
+        print(f"[cost] {model}: no usage.json for {len(skipped)} of {len(axes)} axes, left out of the cost mean: "
+              + ", ".join(skipped[:6]) + (" ..." if len(skipped) > 6 else ""), file=sys.stderr)
+    if not per:
+        raise SystemExit(f"[cost] {model}: no usage.json on any axis")
+    return float(np.mean(per)), float(np.mean(once))
 
 
 def full_run_cost(parts: Sequence[Tuple[float, Tuple[float, float]]]) -> float:
@@ -449,7 +681,11 @@ def subsample(items: Dict[Tuple[str, int, int], float], rank: Dict[str, int], qa
               share: Optional[Tuple[str, int, int]] = None, K: int = FRACTION_K) -> Dict[Tuple[str, int, int], float]:
     """The items of a share and of the fraction m/K (K = FRACTION_K unless given) cut the golden way, rotation r.  A share is ("g", mod,
     part), golden (judge_tier_cost_eval.golden_part), or ("q", mod, part), by question, (q + rank) % mod == part;
-    within a golden share the fraction reads the point's place inside the share's interval."""
+    within a golden share the fraction reads the point's place inside the share's interval.  The fraction is the
+    point's cell, floor(point x K), rotated by r: kept when (cell + r) % K < m, so the K rotations of m = 1 partition
+    the share exactly.  Until 2026-11-08 the point was rotated by r x floor(2^64 / K) before the cell was taken, which
+    put the point 0 (absolute question 0, instruction 0, and the bottom of every golden share) in two of the windows
+    (the review of 2026-11-08, § D; a ceiling offset fixes that point but leaves two at the top of a cell)."""
     one = 1 << 64
     out = {}
     for (n, p, q), v in items.items():
@@ -462,7 +698,7 @@ def subsample(items: Dict[Tuple[str, int, int], float], rank: Dict[str, int], qa
             if (point * share[1]) >> 64 != share[2]:
                 continue
             point = (point * share[1]) % one
-        if m < K and (((point + r * one // K) % one) * K) >> 64 >= m:
+        if m < K and (((point * K) >> 64) + r) % K >= m:
             continue
         out[(n, p, q)] = v
     return out
@@ -484,6 +720,22 @@ def blend(parts: Dict[str, Dict[str, float]]) -> Dict[str, float]:
         return next(iter(parts.values()))
     weights = {m: BLEND_WEIGHTS.get(m, 1.0) for m in parts} if BLEND_WEIGHTS else None
     return combine_tier_judges(parts, weights=weights)
+
+
+def mix_blend_weights(model_of: Dict[str, str], how: str = "table") -> Dict[str, float]:
+    """{judge: raw weight} the mix blends by: judge_score_combine's table with no mode (Luna 4, every other judge
+    TIER_JUDGE_DEFAULT_WEIGHT; the table has no response-mode row, so Jev is at 3 here, not the 12 of description and
+    instruction judging), or 1 each with --mix_weights equal.  Recorded in the mix JSON by name since 2026-11-08 (the
+    review's § C6)."""
+    if how == "equal":
+        return {j: 1.0 for j in model_of}
+    return {j: float(TIER_JUDGE_WEIGHTS.get(m, TIER_JUDGE_DEFAULT_WEIGHT)) for j, m in model_of.items()}
+
+
+def blend_weights_text(weights: Dict[str, float], how: str = "table") -> str:
+    """The subtitle's words for the mix's blend weights, by judge name."""
+    ratio = " : ".join(f"{MIX_SHORT.get(j, j)} {w:g}" for j, w in weights.items())
+    return f"{ratio} (equal)" if how == "equal" else f"{ratio} (judge_score_combine's table, no response-mode row)"
 
 
 #: The judges of the mix figure, the display name of each, and where a judge's settled design is kept (written by
@@ -512,7 +764,9 @@ FIGURE_MIX_SPLITS_61 = ("61 axes, golden splits of the responses between three o
 #: from the score-alone rubric's cells, then 1.62 from Luna's third against its ninth), which folded two things into one
 #: ratio: the gain from coverage, and the recovery of the question-cut penalty.  A share cut by question (the ninth: every
 #: entity judged on the same ninth of the questions) sits below a golden subsample of the same coverage, because its judge
-#: mean rests on 4-5 whole questions where the golden one spreads over most of the 40; the penalty shrinks with coverage.
+#: mean rests on about eleven whole questions where the golden one spreads over most of the 100 (the May tree: 100
+#: questions under 5 instructions, one record each; "4-5 of the 40" here until 2026-11-08, the review's § C4); the
+#: penalty shrinks with coverage.
 #:   1. The lift: the base is raised by its question-cut penalty, measured per judge and axis as a golden ninth of the
 #:      third over the cut ninth (two_part_calibration, from the settled dumps; 2026-11-07: Luna +0.0074, Haiku +0.0039,
 #:      Jev +0.0101 on the 61 axes), scaled to the base's coverage by the (1/c - 1) law and zero at the third (penalty).
@@ -520,8 +774,11 @@ FIGURE_MIX_SPLITS_61 = ("61 axes, golden splits of the responses between three o
 #:   2. Spearman-Brown by question from the lifted base: the arm's own split-half reliability, raised to the judge's
 #:      golden-over-cut ratio at a ninth, the gain scaled by s, measured per judge on golden steps within the third
 #:      (1/9 -> 1/3; 2026-11-07: Luna 1.19, Haiku 1.25, Jev 0.94, and the same on 1/9 -> 2/9).
-#: Known residual: the cut third's own penalty against a golden third, about 0.002 on the six anchor axes, is not lifted,
-#: so extrapolated points may run that much low; scripts/judge_response_anchor.py measures the model against the anchor.
+#: Known residuals: the cut third's own penalty against a golden third, about 0.002 on the six anchor axes, is not lifted,
+#: so extrapolated points may run that much low; and the s-scaled rise from a third to all overshoots the measured
+#: golden rise on the six anchor axes by about twice (Luna one axis +0.0036 against +0.0017), the two roughly cancelling
+#: from a third (the review of 2026-11-08, § C4: every "all" point carries about +-0.004 of systematic error, common
+#: within a judge); scripts/judge_response_anchor.py measures the model against the anchor.
 #: A judge without a third dump (Gemini until 2026-11-07) takes the mean of the others; a mix arm the mean of its
 #: judges.  Measured from each judge's settled third dump alone, whose part 0 of the split in 9 is the cut ninth (the
 #: ninth dump is not read: a design settled at the ninth only, Haiku's k=4, 25% with a third at k=2, 10%, would pair
@@ -535,7 +792,7 @@ CALIBRATION_FILE = "extrapolation_calibration.json"
 
 def penalty(delta9: float, base: float) -> float:
     """The question-cut penalty of a share at coverage ``base``, from the measured ninth-to-third gap ``delta9``: the
-    (1/c - 1) law (a cut share's judge mean rests on c x 40 whole questions, and its loss against a golden subsample
+    (1/c - 1) law (a cut share's judge mean rests on c x 100 whole questions, and its loss against a golden subsample
     grows as 1/c - 1), anchored at the ninth (6 units) and zero at the third (2 units): delta9 x (1/base - 3) / 6;
     nothing above a third."""
     return delta9 * max(0.0, (1.0 / base - 3.0) / 6.0)
@@ -555,6 +812,19 @@ def split_half_reliability(items: Dict[Tuple[str, int, int], float], rank: Dict[
     return float(np.mean(rs))
 
 
+def items_digest(path: Path) -> str:
+    """SHA-256 of a settled dump's items (sorted, compact JSON): what the calibration reads from it."""
+    items = json.loads(gzip.decompress(path.read_bytes()))["result"]["items"]
+    return hashlib.sha256(json.dumps(items, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def calibration_stamp(dumps: Dict[str, Path]) -> Dict[str, List[str]]:
+    """{judge: [dump name, items digest]}: the calibration cache's key.  By the items' hash since 2026-11-08 (the review's
+    § A10): it was the gzip size until then, which an identical rerun can change (gzip stamps the time) and a changed
+    dump can keep; a cache stamped the old way is rebuilt once."""
+    return {j: [p.name, items_digest(p)] for j, p in dumps.items()}
+
+
 def two_part_calibration(args, E: Path, cache: Path) -> dict:
     """Per judge with a settled third dump (settled61/<judge>3.json.gz, the cut third; its part 0 of the split in 9,
     (question + entity rank) % 9 == 0, is the cut ninth, the cells the ninth figures measure): the penalty per axis (a
@@ -562,7 +832,7 @@ def two_part_calibration(args, E: Path, cache: Path) -> dict:
     ninth and of the golden ninth, their ratio, and s (the measured gain on the golden step 1/9 -> 1/3 within the third
     over the raw Spearman-Brown gain, pooled over axes and variants; the 1/9 -> 2/9 step beside it as a check); the
     pooled values for judges without.  On the 61 axes, whatever figure is drawn.  Cached in ``cache``, keyed by the
-    dumps' names and sizes.  From the third dump alone since 2026-11-07 (the cut ninth was read from the ninth dump,
+    dumps' names and items (calibration_stamp).  From the third dump alone since 2026-11-07 (the cut ninth was read from the ninth dump,
     settled61/<judge>.json.gz, until then): a settled design changed at the ninth only (Haiku's k=4, worst 25%, whose
     third exists at k=2, 10%) would otherwise pair a ninth of one design with a third of another, and the designs'
     difference would pass for question-cut penalty.  Such a judge's ninth is lifted by the penalty measured at its
@@ -571,9 +841,7 @@ def two_part_calibration(args, E: Path, cache: Path) -> dict:
     dumps = {j: p for j, p in dumps.items() if p.exists()}
     if not dumps:
         raise SystemExit("two_part_calibration: no judge has a settled third dump (settled61/<judge>3.json.gz)")
-    # by name and size, not mtime: every --judge run rewrites its dump with the same content (gzip stamps the time, so the
-    # bytes differ but not the size), and a recalibration on each would cost minutes for the same numbers
-    stamp = {j: [p.name, p.stat().st_size] for j, p in dumps.items()}
+    stamp = calibration_stamp(dumps)
     if cache.exists() and not getattr(args, "recalibrate", False):
         saved = json.loads(cache.read_text())["result"]
         if saved.get("stamp") == stamp:
@@ -581,8 +849,11 @@ def two_part_calibration(args, E: Path, cache: Path) -> dict:
                 f"{JUDGE_SHORT[c['judge']]} lift at a ninth {c['delta9']:+.4f}, s {c['s']:.2f}" for c in saved["per_judge"].values()),
                 file=sys.stderr)
             return saved
+    if cache.exists():
+        print(f"[extrapolation] {cache}: its dumps' stamp differs from the dumps' now (or --recalibrate); recalibrating",
+              file=sys.stderr)
     data_dir = Path(args.data_dir).resolve()
-    data = Data(E, Path(AXES_61), data_dir, Path(args.instructions_dir))
+    data = Data(E, Path(AXES_61), data_dir, Path(args.instructions_dir), getattr(args, "responses_dir", None))
     _, vkeys, rho_of = projector(data, Path(args.cache_dir), data_dir)
     mean_v = lambda d: float(np.mean(list(d.values())))
     per_judge = {}
@@ -763,14 +1034,18 @@ def main_mix61(args) -> int:
     A = len(rob.read_axes_tsv(Path(args.axes_file)))
     suffix = ("" if args.mix_weights == "table" else f"_{args.mix_weights}") + ("_third" if args.settled_suffix == "3" else "")
     base = 1 / 3 if args.settled_suffix == "3" else NINTH
+    step = share_step(base)          # the share's question modulus, as for the judges (9 for the third until 2026-11-08)
     weights_text = ("1 : 1 each" if args.mix_weights == "equal"
                     else "by judge_score_combine's table (Luna 4, the others 3)")
+    blend_weights = None
     if args.replot_json:
         saved = json.load(open(args.replot_json))["result"]
         if saved["config"].get("weights", "table") != args.mix_weights:
             raise SystemExit(f"[mix] {args.replot_json} was made with --mix_weights {saved['config'].get('weights')}")
         points, check, vkeys = saved["points"], saved["extrapolation_check"], saved["config"]["variants"]
         base = saved["config"].get("base", base)
+        if saved["config"].get("blend_weights"):                    # a JSON from 2026-11-08 on names them
+            weights_text = blend_weights_text(saved["config"]["blend_weights"], args.mix_weights)
         designs_text = "; ".join(saved["config"].get("labels", saved["config"]["judges"]).values())   # arm keys before 2026-11-07
         variants = rob.build_variants(rob.DEFAULT_SLOTS, rob.DEFAULT_LAYERS, list(rob.REGIMES),
                                       K=rob.DEFAULT_SOFT_K, L=rob.DEFAULT_SOFT_SHEAR_L)
@@ -778,7 +1053,7 @@ def main_mix61(args) -> int:
         print(f"[mix] replotting {len(points)} points from {args.replot_json}", file=sys.stderr)
     else:
         data_dir, inst = Path(args.data_dir).resolve(), Path(args.instructions_dir)
-        data = Data(E, Path(args.axes_file), data_dir, inst)
+        data = Data(E, Path(args.axes_file), data_dir, inst, args.responses_dir)
         axes = data.axes
         loaded = {}
         for j in MIX_JUDGES:
@@ -799,10 +1074,12 @@ def main_mix61(args) -> int:
         designs_text = "; ".join(loaded[j][0]["label"] for j in loaded)     # the subtitles name the designs the dumps hold
         model_of = {j: loaded[j][0]["model"] for j in loaded}
         BLEND_WEIGHTS = {m: 1.0 for m in model_of.values()} if args.mix_weights == "equal" else None
+        blend_weights = mix_blend_weights(model_of, args.mix_weights)
+        weights_text = blend_weights_text(blend_weights, args.mix_weights)
         arms = mix_arms(loaded)
         variants, vkeys, rho_of = projector(data, Path(args.cache_dir), data_dir)
         check = extrapolation_check(args, E)
-        points = merge_shifts(arm_points(arms, data, model_of, rho_of, vkeys, check, base=base, step=9), vkeys)
+        points = merge_shifts(arm_points(arms, data, model_of, rho_of, vkeys, check, base=base, step=step), vkeys)
         table = []
         for arm in dict.fromkeys(p["arm"] for p in points.values()):
             n = points[f"{arm}|ninth x {FRACTION_K}/{FRACTION_K}"]
@@ -833,6 +1110,7 @@ def main_mix61(args) -> int:
     title = FIGURE_MIX_61[0]
     result = {"config": {"judge": "mix", "judges": {j: loaded[j][0]["arm"] for j in loaded},
                          "labels": {j: loaded[j][0]["label"] for j in loaded}, "weights": args.mix_weights, "base": base,
+                         "blend_weights": blend_weights, "split_half_step": step,
                          "axes_file": args.axes_file, "variants": vkeys, "prices": PRICES, "october_responses": OCTOBER_RESPONSES,
                          "n_axes": N_AXES, "figures": drawn,
                          "splits": "golden share i of J inside the ninth per judge; points averaged over the J cyclic assignments"},
@@ -844,6 +1122,7 @@ def main_mix61(args) -> int:
 
 
 def main(argv=None) -> int:
+    global N_AXES
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--experiments_dir", default=str(rob.DEFAULT_EXPERIMENTS_DIR))
     ap.add_argument("--data_dir", default=str(rob.DEFAULT_DATA_DIR))
@@ -855,7 +1134,16 @@ def main(argv=None) -> int:
                          "fraction (production, default) or keep the recorded cache reads (measured; files ..._measured.png)")
     ap.add_argument("--judge", choices=sorted(JUDGES_61) + ["mix"], default="luna",
                     help="with --stack_group g61: the judge whose cells are drawn (figures named with it unless Luna)")
-    ap.add_argument("--instructions_dir", default="/tmp/claude-501/corpus_2026-05-24/data")
+    ap.add_argument("--instructions_dir", default=str(DEFAULT_INSTRUCTIONS_DIR),
+                    help=f"the corpus the cells were judged against: the May pin, the data/ of commit {CORPUS_PIN_COMMIT} "
+                         "(default inside the repository, git-ignored; a /tmp path until 2026-11-08); a clear error says how "
+                         "to make it when it is missing")
+    ap.add_argument("--responses_dir", default=None,
+                    help="the responses tree (<kind>/responses, <kind>/scores); default --data_dir (the May tree, whatever "
+                         "--data_dir said, until 2026-11-08)")
+    ap.add_argument("--n_axes", type=int, default=N_AXES,
+                    help=f"the full run's axis count the costs are drawn for (default {N_AXES}, the figures' convention; the "
+                         f"production run judges {PRODUCTION_AXES})")
     ap.add_argument("--cache_dir", default=str(rob.DEFAULT_EXPERIMENTS_DIR / "_tier_eval_scratch" / "robustness_cache"))
     ap.add_argument("--output_dir", required=True)
     ap.add_argument("--stack_format", choices=sorted(FMT_NAME), default=None,
@@ -876,12 +1164,13 @@ def main(argv=None) -> int:
     ap.add_argument("--replot_json", default=None,
                     help="--judge mix: redraw the three mix figures from this saved judge_response_pareto_61_mix*.json (no projections)")
     args = ap.parse_args(argv)
+    N_AXES = args.n_axes
     if args.axes_file is None:
         args.axes_file = AXES_61 if args.stack_group == "g61" else AXES_12
     if args.stack_group == "g61":
         return main_jev61(args) if args.judge == "jev" else main_mix61(args) if args.judge == "mix" else main61(args)
     E, data_dir = Path(args.experiments_dir), Path(args.data_dir).resolve()
-    data = Data(E, Path(args.axes_file), data_dir, Path(args.instructions_dir))
+    data = Data(E, Path(args.axes_file), data_dir, Path(args.instructions_dir), args.responses_dir)
     axes = data.axes
 
     # every judge's items on every axis
@@ -915,7 +1204,8 @@ def main(argv=None) -> int:
             unit[lab] = (u["total_cost_usd"] / (n * len(axes)), 0.0)
             data.read.append(E / "_tier_eval_jev" / lab.lstrip("@") / "usage.json")
     for m, (a, o) in unit.items():
-        print(f"[cost] {m}: {json.dumps({k: round(v, 1) for k, v in prof.get(m, {}).items()})}; ${a * 1e6:.2f} per 1M "
+        tokens = {k: round(v, 1) for k, v in prof.get(m, {}).items() if k != "once_per_item"}
+        print(f"[cost] {m}: {json.dumps(tokens)}; ${a * 1e6:.2f} per 1M "
               f"response-axes, ${o * 1e6:.1f} per 1M responses once; full run, every response: "
               f"${full_run_cost([(1.0, unit[m])]):,.0f}", file=sys.stderr)
     stack_unit = {}
@@ -1096,7 +1386,7 @@ def main_jev61(args) -> int:
     """Jev's question types on the 61 axes (JEV_QUESTIONS_61), each measured at m/3 and m/9 of the ninth and extrapolated,
     its cost the recorded Jev bill (no cache, no discount)."""
     E, data_dir, inst = Path(args.experiments_dir), Path(args.data_dir).resolve(), Path(args.instructions_dir)
-    data = Data(E, Path(args.axes_file), data_dir, inst)
+    data = Data(E, Path(args.axes_file), data_dir, inst, args.responses_dir)
     axes, A = data.axes, len(data.axes)
     variants, vkeys, rho_of = projector(data, Path(args.cache_dir), data_dir)
     arms = []
@@ -1119,13 +1409,12 @@ def main_jev61(args) -> int:
         print(f"[cost] {fam}: ${unit[0] * 1e6:.2f} per 1M response-axes; full run ${full_run_cost([(1.0, unit)]):,.0f}", file=sys.stderr)
         arms.append(dict(key=f"{JEV}@{q}", label=fam, family=fam, members=[("j", cells, None)], cost_parts=[(1.0, unit)],
                          figures=["jev61"], finer=True))
-    check = extrapolation_check(args, E)
-    points = arm_points(arms, data, {"j": JEV}, rho_of, vkeys, check)
-    inputs = data.inputs + calib_inputs(args)
     out = Path(args.output_dir)
     # Jev alone (Roger, 2026-11-05: "take Luna and Haiku off it, we're not interested in comparisons at this point")
-    # the yes/no at other request shapes: each arm at its own measured share (the one-axis cells on 1/27)
-    shape_points = {}
+    # the yes/no at other request shapes: each arm at its own measured share (the one-axis cells on 1/27); the arms
+    # first and the settled dumps written, then the calibration read (the review of 2026-11-08, § A10: a jev3 run is
+    # drawn under the calibration of its own new dump)
+    shape_arms = []
     for a_n, m_n, sh, base in JEV_SHAPES_61:
         lab = "|".join(f"@jb61_noul_a{a_n}m{m_n}_{part}" for part in sh.split("|"))
         third = base > NINTH * (1 + 1e-9)
@@ -1153,8 +1442,14 @@ def main_jev61(args) -> int:
                    figures=["jev_shapes"], finer=base == NINTH)
         if (a_n, m_n) == (20, 31):                # the settled design, for --judge mix (jev3: on the third)
             dump_settled(settled_path(E, "jev3" if third else "jev"), "jev", JEV, "Jev 1.14", arm, cells, data.inputs)
+        shape_arms.append((arm, base))
+    check = extrapolation_check(args, E)
+    points = arm_points(arms, data, {"j": JEV}, rho_of, vkeys, check)
+    inputs = data.inputs + calib_inputs(args)
+    shape_points = {}
+    for arm, base in shape_arms:
         shape_points.update(arm_points([arm], data, {"j": JEV}, rho_of, vkeys, check, base=base,
-                                       step=27 if base < NINTH else 9))
+                                       step=share_step(base)))     # the third's 9 until 2026-11-08
     # 40 x 12-13, the largest clean shape at 40 answers, estimated rather than judged: 40 x 10-11's points, the cost by
     # the dry runs' ratio, and rho lowered per variant by 40 answers' own measured slope in axes a request,
     # (5-6 minus 10-11 axes) x log2(12.2 / 10.17) of a halving
@@ -1201,12 +1496,11 @@ def main61(args) -> int:
     stacking at k = 2, 4, 6, every axis stacked or all but the worst 10%, 15%, 20% or 25%, those chosen by
     cross-fitting over question folds (module docstring); and the three stacking formats.  Each figure is drawn once
     its cells exist; Luna's file names are kept, other judges' carry the judge (judge_response_pareto_answers_haiku.png)."""
-    from results_analysis.judge_tier_cost_plot_pooled import load_measured_cost
     J = JUDGES_61[args.judge]
     model, name, share, base = J["model"], J["name"], J["share"], J["base"]
     E, data_dir, inst = Path(args.experiments_dir), Path(args.data_dir).resolve(), Path(args.instructions_dir)
-    data = Data(E, Path(args.axes_file), data_dir, inst)
-    d12 = Data(E, Path(AXES_12), data_dir, inst)          # the twelve's own cells, and Luna's cost a call
+    data = Data(E, Path(args.axes_file), data_dir, inst, args.responses_dir)
+    d12 = Data(E, Path(AXES_12), data_dir, inst, args.responses_dir)          # the twelve's own cells, and Luna's cost a call
     axes, A = data.axes, len(data.axes)
     i12 = {a.axis_dir: i for i, a in enumerate(d12.axes)}
 
@@ -1218,7 +1512,7 @@ def main61(args) -> int:
                 # the twelve's balanced cells (part 0), and with "balanced|<label>|..." the other parts' cells beside
                 cells = [d12.luna_balanced(i12[a.axis_dir], a.axis_dir)] + \
                         [data.cell(a.axis_dir, model, lab) for lab in label_12.split("|")[1:]]
-                out[a.axis_dir] = None if any(c is None for c in cells) else {k: v for c in cells for k, v in c.items()}
+                out[a.axis_dir] = None if any(c is None for c in cells) else data.union(cells, label_12.split("|"), f"{a.axis_dir} {model}")
             elif label_12 and a.axis_dir in i12:
                 out[a.axis_dir] = data.cell(a.axis_dir, model, label_12.format(i=i12[a.axis_dir], i61=i))
             else:
@@ -1254,70 +1548,34 @@ def main61(args) -> int:
     print(f"[{args.judge}] one axis a call: complete; 40 answers: {'complete' if have40 else 'missing'}; stacked: "
           + ", ".join(f"{fmt} k={k}" for (fmt, k), ok in have.items() if ok), file=sys.stderr)
 
-    def measured_unit(label_of_axis):
-        """(USD per response per axis, 0): a cell's recorded tokens at the model's batch rate, over its items (a union
-        label's cells summed); with the judge's ``cache_read`` and --cost_basis production, the input repriced as that
-        fraction read from the cache."""
-        per = []
-        for i, a in enumerate(axes):
-            cost = items = 0.0
-            for lab in label_of_axis(i, a).split("|"):
-                cd = E / f"{a.axis_dir}{rob.TIER_EVAL_SUFFIX}" / f"{model}{lab}"
-                if not (cd / "usage.json").exists():
-                    cost = None
-                    break
-                if reprice_at:
-                    cost += reprice(cd / "usage.json", reprice_at)
-                elif model == HAIKU and live_usage(cd / "usage.json"):
-                    # a Haiku cell judged in real time read the prompt cache about half as often as by Message Batches
-                    # (46% against 87-91%, 40 calls in flight on fresh prefixes; 2026-11-07, the labelled k=6 and
-                    # 40-answer cells): priced as its plain twin's batch run read it, so that the figure's costs
-                    # compare designs, not transports
-                    twin = cd.parent / f"{model}{lab.replace('rk_pl', 'rk_pn')}" / "usage.json"
-                    cost += reprice(cd / "usage.json", cache_read_share(twin) if twin.exists() else HAIKU_BATCH_CACHE_READ)
-                else:
-                    cost += load_measured_cost(cd / "usage.json", "batch")
-                items += json.load(open(cd / "scores_responses.json"))["_provenance"]["n_items"]
-                data.read.append(cd / "usage.json")
-            if cost is not None:
-                per.append(cost / items)
-        return (float(np.mean(per)), 0.0)
-
     reprice_at = J.get("cache_read") if args.cost_basis == "production" else None
-
-    def reprice(usage_path: Path, read_at: float) -> float:
-        """A cell's tokens at the batch rate, ``read_at`` of its input read from the cache (Gemini's production
-        read share; a Haiku cell judged in real time, its batch twin's)."""
-        from assistant_axis.judge_pricing import cache_rate_factors
-        from results_analysis.judge_tier_cost_plot_pooled import basis_rates, _base_model
-        total = 0.0
-        for key, e in json.load(open(usage_path))["per_model"].items():
-            m = _base_model(e.get("model") or key)
-            rate_in, rate_out = basis_rates(m, "batch")
-            read_factor = cache_rate_factors(m)[1]
-            pt = e.get("prompt_tokens", 0)
-            total += (pt * (1 - read_at + read_at * read_factor) * rate_in + e.get("completion_tokens", 0) * rate_out) / 1e6
-        return total
-
+    lab = lambda label_12, label_61: (lambda i, a: label_12.format(i=i12[a.axis_dir], i61=i)
+                                      if label_12 and a.axis_dir in i12 else label_61.format(i=i))
+    # an explicit-cache judge's once term for a cell judged on the implicit cache, under --cost_basis production: one
+    # creation of the prefix per batch, from the per-call profile of its one-axis cells (every axis, a union label's
+    # parts summed); a cell that recorded its caches pays those instead (measured_unit)
+    once_profile = None
+    if model in EXPLICIT_CACHE_MODELS and reprice_at is not None:
+        k1_label = lab(J["k1_12"], J["k1_61"])
+        once_profile = prefix_once_per_item(per_call_profile(data, model, lambda i: k1_label(i, axes[i]), skip_first=False), model)
+    unit_of = lambda label_of_axis: measured_unit(E, axes, model, label_of_axis, reprice_at, once_profile, data.read)
     if args.judge == "luna":     # as since 2026-11-04: Luna's production cost model a call, the stacked runs measured
         unit_k1 = judge_costs(per_call_profile(d12, LUNA, lambda i: f"@r1_pnn20_s9p0g12_a{i}"), LUNA)
         unit_40 = judge_costs(per_call_profile(d12, LUNA, lambda i: f"@r1_pnn40_s9p0g12_a{i}c"), LUNA) if have40 else None
-        stack_unit = {key: (measured_unit(lambda i, a, key=key: fmt_label(*key))[0], unit_k1[1])
+        stack_unit = {key: (unit_of(lambda i, a, key=key: fmt_label(*key))[0], unit_k1[1])
                       for key, ok in have.items() if ok}
     else:                        # every arm measured the same way: its recorded tokens at the batch rate
-        lab = lambda label_12, label_61: (lambda i, a: label_12.format(i=i12[a.axis_dir], i61=i)
-                                          if label_12 and a.axis_dir in i12 else label_61.format(i=i))
-        unit_k1 = measured_unit(lab(J["k1_12"], J["k1_61"]))
-        unit_40 = measured_unit(lab(J["n40_12"], J["n40_61"])) if have40 else None
-        stack_unit = {key: measured_unit(lambda i, a, key=key: fmt_label(*key)) for key, ok in have.items() if ok}
-    unit_80 = measured_unit(lambda i, a: J["n80_61"].format(i=i)) if have80 else None
-    unit_st40 = measured_unit(lambda i, a: st40_label) if have_st40 else None
+        unit_k1 = unit_of(lab(J["k1_12"], J["k1_61"]))
+        unit_40 = unit_of(lab(J["n40_12"], J["n40_61"])) if have40 else None
+        stack_unit = {key: unit_of(lambda i, a, key=key: fmt_label(*key)) for key, ok in have.items() if ok}
+    unit_80 = unit_of(lambda i, a: J["n80_61"].format(i=i)) if have80 else None
+    unit_st40 = unit_of(lambda i, a: st40_label) if have_st40 else None
     for nm, u in [("one axis a call", unit_k1), ("40 answers a call", unit_40), ("80 answers a call", unit_80),
                   (f"{dfmt_name} stacking, 40 answers a call", unit_st40)] + \
                  [(f"{FMT_NAME[f]} k={k}", u) for (f, k), u in stack_unit.items()]:
         if u:
-            print(f"[cost] {nm}: ${u[0] * 1e6:.2f} per 1M response-axes; full run, every response: "
-                  f"${full_run_cost([(1.0, u)]):,.0f}", file=sys.stderr)
+            print(f"[cost] {nm}: ${u[0] * 1e6:.2f} per 1M response-axes, ${u[1] * 1e6:.2f} per 1M responses once; full run, "
+                  f"every response: ${full_run_cost([(1.0, u)]):,.0f}", file=sys.stderr)
 
     variants, vkeys, rho_of = projector(data, Path(args.cache_dir), data_dir)
     fold = lambda key: int(((data.qabs[key[2]] * INV_PHI) % 1.0) * CROSSFIT_FOLDS)
@@ -1392,6 +1650,19 @@ def main61(args) -> int:
                          family=f"{name} stacked, {dfmt_name}, worst {pct}% one axis a call, 40 answers a call", members=[("j", merged, None)],
                          cost_parts=[(n / A, unit_40), (1 - n / A, unit_st40)], figures=["settled_answers"], finer=sk in (2, 4)))
 
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    data.read += d12.read
+    cell_inputs = data.inputs + d12.inputs + [current_files_input(dep_key="cells", paths=sorted(set(data.read)))]
+    # the settled design, for --judge mix, written before the calibration is read (the review of 2026-11-08, § A10):
+    # a <judge>3 run whose design changed is then drawn under the calibration of its own new dump
+    if settled and dfmt == settled_fmt and have.get((dfmt, sk)):
+        s_arm = next(a for a in arms if a["key"] == f"{model}@{dfmt}x{round(100 * ssh)}k{sk}")
+        dump_settled(settled_path(E, args.judge), args.judge, model, name, s_arm, s_arm["members"][0][1], cell_inputs,
+                     extra={"left_out": left_out.get(s_arm["key"]), "stack_format": dfmt, "settled": list(settled)})
+    elif settled and dfmt != settled_fmt:
+        print(f"[{args.judge}] drawn for the {dfmt_name} format, not the judge's settled {FMT_NAME[settled_fmt]}: no settled dump written",
+              file=sys.stderr)
     check = extrapolation_check(args, E)
     points = arm_points(arms, data, {"j": model}, rho_of, vkeys, check, base=base, step=J["step"])
     ref = points[f"{model}@k1|ninth x {FRACTION_K}/{FRACTION_K}"]["rho"]
@@ -1400,18 +1671,7 @@ def main61(args) -> int:
         d = np.array([p["rho"][vk] - ref[vk] for vk in vkeys])
         print(f"[measured share] {arm['label']:50s} cost {p['cost']:6.0f}  rho {np.mean(list(p['rho'].values())):.4f}  "
               f"minus one axis a call, same coverage: slot 0 {d[:6].mean():+.4f}, slot 6 {d[6:].mean():+.4f}", file=sys.stderr)
-
-    out = Path(args.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    data.read += d12.read
-    inputs = data.inputs + d12.inputs + [current_files_input(dep_key="cells", paths=sorted(set(data.read)))] + calib_inputs(args)
-    if settled and dfmt == settled_fmt and have.get((dfmt, sk)):      # the settled design, for --judge mix
-        s_arm = next(a for a in arms if a["key"] == f"{model}@{dfmt}x{round(100 * ssh)}k{sk}")
-        dump_settled(settled_path(E, args.judge), args.judge, model, name, s_arm, s_arm["members"][0][1], inputs,
-                     extra={"left_out": left_out.get(s_arm["key"])})
-    elif settled and dfmt != settled_fmt:
-        print(f"[{args.judge}] drawn for the {dfmt_name} format, not the judge's settled {FMT_NAME[settled_fmt]}: no settled dump written",
-              file=sys.stderr)
+    inputs = cell_inputs + calib_inputs(args)
     overlay = None
     if args.overlay_json:
         overlay = json.load(open(args.overlay_json))["result"]["points"]
@@ -1445,7 +1705,8 @@ def main61(args) -> int:
                                              f"({Path(args.overlay_json).name})" if sub_overlay else ""),
              axes_file=args.axes_file, base=base,
              min_cost=MIN_COST_61 if fig_key in ("luna61", "settled_answers", "settled_formats") else 0.0,
-             answers_key=fig_key in ("answers", "settled_answers"), overlay=sub_overlay)
+             answers_key=fig_key in ("answers", "settled_answers"), overlay=sub_overlay,
+             cost_text=GEMINI_COST_TEXT_MEASURED if model in EXPLICIT_CACHE_MODELS and reprice_at is None else None)
         STYLE_OVERRIDE.clear()
         drawn.append(fname)
         print(f"wrote {out / fname}", file=sys.stderr)
@@ -1458,7 +1719,13 @@ def main61(args) -> int:
                          "fractions": "m/3 of the measured share, golden (judge_tier_cost_eval.golden_point), 3 rotations",
                          "extrapolation": "Spearman-Brown from a split half by question",
                          "unit_costs_basis": "Luna: one axis a call by its production cost model, stacked runs measured; "
-                                             "other judges: every arm's recorded tokens at the batch rate"},
+                                             "other judges: every arm's recorded tokens at the batch rate"
+                                             + ("; Gemini's input at GEMINI_CACHE_READ from an explicit cache, and once per "
+                                                "response its creation and storage (recorded, or one creation of the prefix "
+                                                "per batch)" if model in EXPLICIT_CACHE_MODELS and reprice_at is not None else ""),
+                         "cost_basis": args.cost_basis, "cache_read": reprice_at,
+                         "stack_format": dfmt, "settled": list(settled) if settled else None,
+                         "settled_format": settled_fmt, "split_half_step": J["step"]},
               "unit_costs": {"one axis a call": unit_k1, "40 answers a call": unit_40,
                              **{f"{FMT_NAME[f]} k={k}": u for (f, k), u in stack_unit.items()}},
               "left_out_folds": left_out, "extrapolation_check": check, "points": points}
@@ -1563,9 +1830,19 @@ def style_of(family: str) -> Tuple[str, str]:
     return STYLE_OVERRIDE.get(family) or FAMILY_STYLE[canonical_family(family)]
 
 
+#: The subtitle's account of Gemini's cost, as implemented (the review of 2026-11-08, § A9); --cost_basis measured
+#: draws GEMINI_COST_TEXT_MEASURED instead
+GEMINI_COST_TEXT = (f"Gemini by its Batch API with explicit caches ({GEMINI_CACHE_READ:.0%} of the input read at 0.1x; each cache "
+                    f"created once per batch of answers at the batch input rate, x{cache_rate_factors(GEMINI)[0]:g} an unverified "
+                    "assumption, from the cells' recorded writes or their prefix, and stored for the seconds recorded)")
+GEMINI_COST_TEXT_MEASURED = ("Gemini as its cells recorded the tokens (implicit caches; an explicit cell's recorded creation and "
+                             "storage once per response)")
+
+
 def plot(points: Dict[str, dict], variants, out_png: Path, title: str, n_axes: int, check: dict, inputs,
          ref_arms=frozenset(), lead: str = "", axes_file: str = AXES_12, base: float = NINTH,
-         min_cost: float = 0.0, answers_key: bool = False, overlay: Optional[Dict[str, dict]] = None) -> None:
+         min_cost: float = 0.0, answers_key: bool = False, overlay: Optional[Dict[str, dict]] = None,
+         cost_text: Optional[str] = None) -> None:
     """``min_cost``: points below it are not drawn, but the frontier is the hull of every point, so its line (and an
     arm's) runs from the cheapest drawn point toward the next one below, cut at the left edge (Roger, 2026-11-05: "do
     use the best point below $10 to figure out where the Pareto frontier goes next, and avoid going down the $10
@@ -1644,7 +1921,7 @@ def plot(points: Dict[str, dict], variants, out_png: Path, title: str, n_axes: i
             if c == 0:
                 ax.set_ylabel("1 / (1 - mean rho)", fontsize=9)
             if r == len(regimes) - 1:
-                ax.set_xlabel("estimated total cost of a full run (USD, 200 October axes)", fontsize=9)
+                ax.set_xlabel(f"estimated total cost of a full run (USD, {N_AXES} October axes)", fontsize=9)
     ref_fams = {p["family"] for p in points.values() if p["arm"] in ref_arms}
     present = list(dict.fromkeys(p["family"] for p in points.values()))
     order = list(FAMILY_STYLE)
@@ -1667,15 +1944,16 @@ def plot(points: Dict[str, dict], variants, out_png: Path, title: str, n_axes: i
     handles += ([plt.Line2D([0], [0], marker="o", color="#777777", markerfacecolor="none", lw=0,
                             label=f"extrapolated ({', '.join(extrapolated)})")] if extrapolated else []) + \
                [plt.Line2D([0], [0], marker="o", color="#222222", markerfacecolor="none", markersize=10, lw=0,
-                           label="on the frontier (its convex hull)")]
+                           label="on the frontier (its convex hull in linear cost; the x axis is log)")]
     fig.legend(handles=handles, loc="lower center", ncol=4, fontsize=8.5, frameon=False, bbox_to_anchor=(0.5, 0.0))
     sub = ("\n".join(textwrap.wrap(f"{n_axes} axes ({axes_file}); {lead}", 230)) + "\n" + "\n".join(textwrap.wrap(
            f"{'a ninth' if base == NINTH else 'all' if base >= 1 else Fraction(base).limit_denominator(1000)} of the kept responses measured: points from {Fraction(smallest).limit_denominator(1000)} (smallest drawn) to "
            f"{Fraction(base).limit_denominator(1000)}, subsampled the golden way (absolute question and instruction)"
            f"{f'; nothing below ${min_cost:.0f} drawn' if min_cost else ''}; larger coverages extrapolated in two parts "
-           f"(hollow: {calibration_text(check, base)})", 230)) + "\n"
-           f"cost of a full run, 200 October axes (1,273 entities x 425 kept responses) at the point's coverage, every prefix cached: Luna by Flex, "
-           f"Haiku by Message Batches, Gemini by its Batch API with explicit caches, Jev at its measured cost (no cache)")
+           f"(hollow: {calibration_text(check, base)})", 230)) + "\n" + "\n".join(textwrap.wrap(
+           f"cost of a full run, {N_AXES} October axes (1,273 entities x 425 kept responses; the {PRODUCTION_AXES}-axis production "
+           f"run costs {PRODUCTION_AXES / N_AXES:.2f}x) at the point's coverage, every prefix cached: Luna by Flex, Haiku by Message "
+           f"Batches, {cost_text or GEMINI_COST_TEXT}, Jev at its measured cost (no cache)", 230)))
     fig.suptitle(title, fontsize=13, fontweight="bold", y=0.995)
     fig.text(0.5, 0.965, sub, ha="center", va="top", fontsize=8.5)
     n_sub = sub.count("\n") + 1                   # the panels move down for a fifth subtitle line

@@ -63,7 +63,7 @@ import numpy as np
 
 from assistant_axis.judge_pricing import (
     GPT_MINI_RATE_IN, GPT_MINI_RATE_OUT, SONNET_RATE_IN, SONNET_RATE_OUT,
-    cache_rate_factors, price_for_model,
+    cache_rate_factors, cache_storage_rate, price_for_model,
 )
 from assistant_axis.plot_metadata import png_metadata
 from assistant_axis.provenance import (
@@ -154,8 +154,10 @@ def load_measured_cost(usage_path: Path, price_basis: str = DEFAULT_PRICE_BASIS)
     (the default, the real price) and ``list`` recompute the cost from the
     recorded token counts at each model's own batch or Flex rate (:func:`basis_rates`)
     or at its real-time price, whatever transport the cell was judged by, so that
-    every point on one plot is priced the same way.  A model the pricing table
-    does not know falls back to the recorded cost with a warning.
+    every point on one plot is priced the same way; an explicit cache's storage is
+    priced at the model's one storage rate under both (Google's per token-hour
+    rate does not depend on the tier).  A model the pricing table does not know
+    falls back to the recorded cost with a warning.
     """
     if not usage_path.exists():
         return None
@@ -179,6 +181,18 @@ def load_measured_cost(usage_path: Path, price_basis: str = DEFAULT_PRICE_BASIS)
         plain = entry.get("prompt_tokens", 0) - written - read
         total += ((plain + written * write_factor + read * read_factor) * rate_in
                   + entry.get("completion_tokens", 0) * rate_out) / 1e6
+        # an explicit cache's storage (Gemini, token-hours; unpriced before 2026-11-08, a few thousandths of a dollar
+        # a cell: the caches live seconds) at the model's one storage rate under every basis (since the fifth review
+        # of 2026-11-08, § C 7; the batch basis took the batch factor before): Google bills context-cache storage per
+        # token-hour at one rate whatever the request's tier.  An assumption from the price list, not yet checked
+        # against a bill; the recorded basis keeps what judge_pricing charged at the time
+        hours = float(entry.get("cache_storage_token_hours", 0.0) or 0.0)
+        if hours:
+            try:
+                total += hours * cache_storage_rate(model) / 1e6
+            except KeyError:
+                print(f"WARNING: {usage_path}: no cache storage rate for {model!r}; its storage left unpriced",
+                      file=sys.stderr)
     return total
 
 
@@ -241,12 +255,18 @@ def pareto_frontier(points: List[Tuple[float, float]], hull: bool = True) -> Lis
     frontier if they are on its convex hull"), on the upper convex hull.  Quality is 1/(1 - mean rho), as
     every caller passes it; the hull is taken on mean rho = 1 - 1/quality against linear cost, the units of
     an exchange rate (rho per $ per axis), so that a point under the chord of its neighbours, the best
-    choice at no exchange rate, is left off.  A point on the chord itself stays.  ``hull=False``: the
-    non-dominated points alone, the rule before that date."""
+    choice at no exchange rate, is left off.  A point on the chord itself stays, and so do both of two
+    identical points.  ``hull=False``: the non-dominated points alone, the rule before that date.  A point
+    whose cost or quality is not finite (a NaN rho, an arm with no cost) is never on the frontier and takes
+    no part in it (since 2026-11-08, the review's § A10: a NaN point and its two neighbours used to stay on
+    it, since every comparison with NaN is false)."""
+    finite = [i for i, (c, q) in enumerate(points) if math.isfinite(c) and math.isfinite(q)]
     indices = []
-    for i, (cost_i, quality_i) in enumerate(points):
+    for i in finite:
+        cost_i, quality_i = points[i]
         dominated = False
-        for j, (cost_j, quality_j) in enumerate(points):
+        for j in finite:
+            cost_j, quality_j = points[j]
             if j == i:
                 continue
             if cost_j <= cost_i and quality_j >= quality_i and (cost_j < cost_i or quality_j > quality_i):

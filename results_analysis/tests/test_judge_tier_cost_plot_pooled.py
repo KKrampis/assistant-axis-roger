@@ -258,6 +258,36 @@ def test_the_frontier_keeps_only_points_on_its_convex_hull() -> None:
     assert ptp.pareto_frontier(line) == [0, 1, 2]
 
 
+def test_the_frontier_on_nan_duplicates_equal_costs_and_one_point() -> None:
+    """The code review of 2026-11-08, § A10: a NaN point and its two neighbours stayed on the frontier (every comparison
+    with NaN is false).  A point with a non-finite cost or quality is never on it and takes no part; two identical
+    points are both on it; of two at one cost the better one alone; one point is its own frontier."""
+    q = lambda rho: 1 / (1 - rho)
+    nan = float("nan")
+    pts = [(0.01, q(0.70)), (0.015, nan), (0.02, q(0.72)), (0.025, q(0.705)), (0.03, q(0.74)), (nan, q(0.99)),
+           (float("inf"), q(0.995))]
+    assert ptp.pareto_frontier(pts) == [0, 2, 4]
+    assert ptp.pareto_frontier(pts, hull=False) == [0, 2, 4]
+    assert ptp.pareto_frontier([(0.01, q(0.70)), (0.02, q(0.72)), (0.02, q(0.72)), (0.04, q(0.73))]) == [0, 1, 2, 3]
+    assert ptp.pareto_frontier([(0.01, q(0.70)), (0.02, q(0.71)), (0.02, q(0.725)), (0.04, q(0.73))]) == [0, 2, 3]
+    assert ptp.pareto_frontier([(0.05, q(0.6))]) == [0]
+    assert ptp.pareto_frontier([(nan, nan)]) == [] and ptp.pareto_frontier([]) == []
+
+
+def test_measured_cost_prices_explicit_cache_storage(tmp_path: Path) -> None:
+    """Gemini's explicit caches record storage in token-hours (2026-11-05); priced since 2026-11-08, left out before.
+    EXPECTATION CHANGED 2026-11-08 (the fifth review's § C 7): storage is priced at the model's one rate, $1.00 per 1M
+    token-hours, under every basis, since Google bills storage per token-hour at one rate whatever the request's
+    tier; the batch basis took the batch factor ($0.50) until then.  The tokens keep their basis's rates."""
+    u = tmp_path / "usage.json"
+    u.write_text(json.dumps({"per_model": {"gemini-3.1-flash-lite:flex": {
+        "model": "gemini-3.1-flash-lite:flex", "prompt_tokens": 1_000_000, "cache_write_tokens": 100_000,
+        "cache_read_tokens": 800_000, "cache_storage_token_hours": 2_000_000.0, "completion_tokens": 0}}}))
+    tokens = (100_000 + 100_000 * 1.0 + 800_000 * 0.1) / 1e6
+    assert load_measured_cost(u, "batch") == pytest.approx(tokens * 0.125 + 2.0 * 1.00)
+    assert load_measured_cost(u, "list") == pytest.approx(tokens * 0.25 + 2.0 * 1.00)
+
+
 def test_measured_cost_prices_cache_tokens_as_billed(tmp_path: Path) -> None:
     """A cached-prefix cell (2026-11-04): reads at a tenth of the input rate, writes at 1.25 times."""
     from results_analysis.judge_tier_cost_plot_pooled import load_measured_cost

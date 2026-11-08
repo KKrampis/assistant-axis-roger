@@ -9,12 +9,14 @@ how to read the figures, not what was decided.
 
 ## 1. Two ways of taking a fraction of the responses
 
-Every entity (1,273 personas: traits and roles) has 425 kept responses in the May data, to 40 questions under 5
-instructions, a couple of samples each.  Judging a fraction of them can be done two ways.
+Every entity (1,273 personas: traits and roles) has 425 kept responses in the May data, to 100 questions under 5
+instructions, one sample each (500 records, 425 kept on average; until 2026-11-08 this paragraph said 40 questions
+and a couple of samples, which was wrong, as the code review of that day found).  Judging a fraction of them can be
+done two ways.
 
 **Cut by question.**  Keep whole questions: for coverage 1/9, every entity is judged on the same ninth of the questions
-(4–5 of the 40, all their instructions and samples; rotated by entity rank, so the questions differ between entities but
-each entity's judged mean rests on 4–5 questions).  This is how the pilots were judged: the tool cut by question until
+(about 11 of the 100, all their instructions; rotated by entity rank, so the questions differ between entities but
+each entity's judged mean rests on about 11 questions).  This is how the pilots were judged: the tool cut by question until
 2026-11-04, the batches of 20 answers to one question made it the natural unit, and every later cell had to match the
 earlier ones to be comparable and extendable.  The ninth (parts 0, 9 and 18 of a split in 27) and the third (parts 0, 3
 and 6 of a split in 9) that every judge was run on are cuts of this kind.
@@ -111,7 +113,11 @@ cached as [`extrapolation_calibration.json`](../../roger/axis_judge_experiments/
 beside the figures (remade when a third dump changes), and are named in every figure's subtitle.  A judge without a
 third dump took the mean of the others (Gemini until 2026-11-07); a mix arm takes the mean of its judges.  Known
 residuals: the cut third's own penalty (about 0.002) is not lifted, so extrapolated
-points may run that much low; and the calibration is per judge and axis, not per projection variant (below).  The anchor
+points may run that much low; on the six anchor axes the s-scaled rise from a third to all is about twice the measured
+golden rise (Luna one axis +0.0036 against +0.0017, Luna settled +0.0045 against +0.0026, Haiku one axis +0.0034
+against +0.0019), which that unlifted penalty offsets, so from a third the model's level is right partly by
+cancellation (the code review of 2026-11-08, § C4), and every "all" point should be read as carrying about ±0.004 of
+systematic error that is common within a judge; and the calibration is per judge and axis, not per projection variant (below).  The anchor
 script ([`judge_response_anchor.py`](../../scripts/judge_response_anchor.py)) draws the model's predictions from the ninth
 and from the third against the anchor's measured golden curve, and prints the s each measurement implies beside the
 calibrated one.
@@ -175,8 +181,15 @@ axes are just easier or harder for all judges."  [`judge_response_error_bars.py`
 (tests: [`test_judge_response_error_bars.py`](../../results_analysis/tests/test_judge_response_error_bars.py)) reads the
 settled dumps that `--judge mix` reads and takes the same arms, each judge alone and the golden splits of three and of
 four, and applies every draw identically to every arm, axis and variant, reporting each arm's **paired difference from
-the best golden split** under the draw, so that an axis or a question that is hard for every judge cancels.  Three
-components, reported separately and in quadrature:
+a pre-specified reference arm** under the draw, so that an axis or a question that is hard for every judge cancels.
+The reference is the all-four golden split by default (`--reference`; since 2026-11-08, when the code review found
+that the earlier reference, the best split chosen on the same data, made the standard errors read strong, the
+maximum of five correlated estimates exceeding the mean by about 1.2 SE under a null; `--reference best` gives the
+old reading, labelled as selected on the same data).  Beside the differences the script reports a **selection table**:
+within the axis draws and within the question draws, the probability that each split is best, and the observed best's
+margin corrected by the bootstrap mean of (the maximum − the observed best's value).  Three components, reported
+separately, the axis redraw the headline (the axis bootstrap already carries each axis's question and rejudge noise,
+so the components are no longer added in quadrature, which overstated the total by up to a tenth):
 
 1. **Redrawing the questions**: a bootstrap over the third's 100 question positions (every arm keeps its items with their
    judge assignment; the positions are resampled with replacement and the entity means recomputed with the
@@ -204,31 +217,43 @@ pairs differ a little in design (the axes a call), so their sd overstates pure r
 worst 15%; Gemini k=6 plain, worst 25%; Jev 20 answers × 30–31 axes a request;
 [judge_response_error_bars_third.json](../../roger/axis_judge_experiments/response_pareto/judge_response_error_bars_third.json)):
 
-| arm | ρ at the third | Δ vs HGJ | SE questions | SE axes | SE rejudging | SE all | Δ/SE |
-|---|---|---|---|---|---|---|---|
-| Haiku + Gemini + Jev | 0.7603 | 0 | | | | | |
-| all four | 0.7582 | −0.0021 | 0.0003 | 0.0011 | 0.0001 | 0.0012 | −1.8 |
-| Luna + Haiku + Jev | 0.7576 | −0.0027 | 0.0005 | 0.0018 | 0.0001 | 0.0019 | −1.4 |
-| Luna + Gemini + Jev | 0.7570 | −0.0034 | 0.0005 | 0.0014 | 0.0002 | 0.0015 | −2.2 |
-| Luna + Haiku + Gemini | 0.7525 | −0.0078 | 0.0004 | 0.0020 | 0.0001 | 0.0020 | −3.8 |
-| Jev alone | 0.7520 | −0.0083 | 0.0012 | 0.0040 | 0.0001 | 0.0042 | −2.0 |
-| Haiku alone | 0.7460 | −0.0143 | 0.0007 | 0.0030 | 0.0003 | 0.0031 | −4.6 |
-| Gemini alone | 0.7446 | −0.0157 | 0.0006 | 0.0027 | 0.0002 | 0.0028 | −5.7 |
-| Luna alone | 0.7402 | −0.0201 | 0.0011 | 0.0037 | 0.0003 | 0.0039 | −5.1 |
+The table is the script's own, redrawn 2026-11-08 against the pre-specified reference (the all-four split); the
+reading of 2026-11-07 against the best split is in the history below.
+
+| arm | ρ at the third | Δ vs all four | SE axes (headline) | Δ/SE | SE questions | SE rejudging | Δ at slot 0 | Δ at slot 6 | P(best), axes | P(best), questions |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Haiku + Gemini + Jev | 0.7603 | +0.0021 | 0.0011 | 1.9 | 0.0003 | 0.0001 | +0.0040 | +0.0003 | 0.92 | 1.00 |
+| all four (reference) | 0.7582 | 0 | | | | | | | 0.01 | 0.00 |
+| Luna + Haiku + Jev | 0.7576 | −0.0006 | 0.0010 | −0.6 | 0.0003 | 0.0001 | +0.0010 | −0.0021 | 0.06 | 0.00 |
+| Luna + Gemini + Jev | 0.7570 | −0.0012 | 0.0009 | −1.4 | 0.0003 | 0.0001 | −0.0004 | −0.0021 | 0.01 | 0.00 |
+| Luna + Haiku + Gemini | 0.7525 | −0.0057 | 0.0012 | −4.6 | 0.0003 | 0.0001 | −0.0096 | −0.0017 | 0.00 | 0.00 |
+| Jev alone | 0.7520 | −0.0062 | 0.0045 | −1.4 | 0.0012 | 0.0002 | +0.0082 | −0.0206 | | |
+| Haiku alone | 0.7460 | −0.0122 | 0.0028 | −4.3 | 0.0008 | 0.0003 | −0.0150 | −0.0094 | | |
+| Gemini alone | 0.7446 | −0.0136 | 0.0030 | −4.5 | 0.0007 | 0.0002 | −0.0183 | −0.0088 | | |
+| Luna alone | 0.7402 | −0.0180 | 0.0027 | −6.6 | 0.0009 | 0.0002 | −0.0216 | −0.0144 | | |
+
+Selection: the observed best split, Haiku + Gemini + Jev, is the best in 92% of the 2,000 axis draws and in every one
+of the 200 question draws; its margin over the reference corrected for having been chosen on these data is +0.0021
+either way (selection bias 0.0001 and 0.0000).
 
 What it says.  The axis redraw is the component that matters.  Rejudging is negligible: at a third each entity mean
 averages about 150 items, so even Haiku's 13.6 points of per-item noise moves a split's ρ by 0.0001.  The question
-redraw is three to five times smaller than the axis redraw.  With the axes in, Haiku + Gemini + Jev leads all four by
-0.0021 at 1.8 standard errors, Luna + Haiku + Jev by 0.0027 at 1.4 and Luna + Gemini + Jev by 0.0034 at 2.2: the same
-order as on the ninth dumps, where the margins are 0.003–0.005 at 2.7–3.1 standard errors
-([judge_response_error_bars_ninth.json](../../roger/axis_judge_experiments/response_pareto/judge_response_error_bars_ninth.json)),
-so the third leans the same way without settling it alone.  Leaving Jev out costs 0.0078 at 3.8 standard errors, and
-any split beats any judge alone by 4.6–5.7 (Jev alone by 2.0, the single judge with the widest axis error bar).  Before
-Haiku's labelled third landed (the morning's reading, Haiku's third at k=2, worst 10%), the three Jev-containing 3-ways
-and the 4-way lay within 1.3–1.4 standard errors of one another, Haiku + Gemini + Jev leading all four by 0.0017 ± 0.0012.
-The cruder check agrees: on each of the third's three ninths alone (parts 0, 3 and 6 of the split in 9), Haiku + Gemini +
-Jev leads all four by 0.0035, Luna + Gemini + Jev by 0.0054 and Luna + Haiku + Jev by 0.0056, with a spread of
-0.0002–0.0004 across the three.  The absolute standard errors (not reported above) are about 0.002 for the questions and
+redraw is three to five times smaller than the axis redraw.  Against the all-four reference, Haiku + Gemini + Jev
+leads by 0.0021 at 1.9 standard errors on the third and by 0.0032 at 3.0 on the ninth
+([judge_response_error_bars_ninth.json](../../roger/axis_judge_experiments/response_pareto/judge_response_error_bars_ninth.json):
+there Luna + Gemini + Jev sits at −0.0017 and Luna + Haiku + Jev at −0.0019, both at about 2 SE below the reference,
+and Haiku + Gemini + Jev is the best in every draw), so the third leans the same way as the ninth without settling it
+alone, and the margin is a slot-0 effect (+0.0040 at slot 0 against +0.0003 at slot 6 on the third).  Leaving Jev out
+costs 0.0057 at 4.6 standard errors, and any split beats any judge alone by 4.3–6.6 (Jev alone by 1.4, the single
+judge with the widest axis error bar).  The history: the reading of 2026-11-07 took the best split as the reference,
+which made the same differences read as 1.8 (all four), 1.4 (Luna + Haiku + Jev) and 2.2 (Luna + Gemini + Jev)
+standard errors on the third and 2.7–3.1 on the ninth; the code review of 2026-11-08 (§ C2) found that reading
+optimistic by about 1.2 SE under a null, which is why the reference is pre-specified now; and before Haiku's labelled
+third landed (Haiku's third at k=2, worst 10%) the three Jev-containing 3-ways and the 4-way lay within 1.3–1.4 standard
+errors of one another, Haiku + Gemini + Jev leading all four by 0.0017 ± 0.0012.  The cruder check agrees: on each of
+the third's three ninths alone (parts 0, 3 and 6 of the split in 9), Haiku + Gemini + Jev leads all four by 0.0035,
+Luna + Haiku + Jev trails it by 0.0021 and Luna + Gemini + Jev by 0.0020, with a spread of 0.0001–0.0002 across the
+three.  The absolute standard errors (not reported above) are about 0.002 for the questions and
 0.009 for the axes on every arm: that is the error bar on a single number, and most of it is common to every arm.  If
 the differences held at their point values, the 321 production axes would shrink the axis SE by a factor of about 2.3
 and separate the splits.

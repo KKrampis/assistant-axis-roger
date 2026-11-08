@@ -158,6 +158,9 @@ def main(argv=None) -> int:
         for k, f in files.items():
             if pts[k] is not None:
                 inputs.append(current_file_input(f"{j}_{k}", f))
+        if pts["ninth"] is None:          # its calibration is read from the ninth JSON (left out until 2026-11-08 by a crash)
+            print(f"[anchor] {j}: no ninth JSON ({files['ninth'].name}); left out", file=sys.stderr)
+            continue
         if pts["anchor"] is None:
             print(f"[anchor] {j}: no anchor JSON ({files['anchor'].name}); predictions only", file=sys.stderr)
         check = load_check(files["ninth"])
